@@ -7,6 +7,8 @@ import sys
 import tkinter as tk
 from tkinter import filedialog, ttk
 
+from .image import DEFAULT_CENTER_RADIUS_PX
+
 
 @dataclass(frozen=True)
 class Field:
@@ -53,7 +55,8 @@ OPERATIONS = {
          Field("Обучающие серии (через запятую)", "list", "--train"),
          Field("Валидационные серии (через запятую)", "list", "--validation", optional=True),
          Field("Тестовые серии (через запятую)", "list", "--test", optional=True),
-         Field("Диапазоны φ (серия, от, до, по одному на строку)", "angles", "--phi-range", optional=True),
+         Field("Диапазоны φ (серия, от, до)", "series-values", "--phi-range", optional=True),
+         Field("Поправки, мм (серия, X, Y)", "series-values", "--series-offset-mm", optional=True),
          ALLOW_MISSING),
     ),
     "Проверка манифеста": (
@@ -62,7 +65,9 @@ OPERATIONS = {
     "Обучение модели": (
         "train", "Обучает SpotCNN по манифесту и сохраняет новый файл весов.",
         (MANIFEST, Field("Новый файл весов", "save", suffix=".pt"), DEVICE,
+         Field("Начальные веса для дообучения", "file", "--init-checkpoint", ".pt", optional=True),
          Field("Эпохи", "entry", "--epochs", default="12"),
+         Field("Скорость обучения", "entry", "--learning-rate", default="0.001"),
          Field("Начальное число генератора (seed)", "entry", "--seed", default="17")),
     ),
     "Оценка модели": (
@@ -71,6 +76,7 @@ OPERATIONS = {
          Field("Выборка", "choice", "--split", default="validation", choices=("validation", "test")),
          Field("Ранжирование", "choice", "--ranking", default="contrast", choices=("contrast", "cnn")),
          Field("Мин. оценка (0–1)", "entry", "--min-score", default="0"),
+         Field("Радиус исключения центра, пикс.", "entry", "--center-radius-px", default=str(DEFAULT_CENTER_RADIUS_PX)),
          Field("Допуск совпадения, пикс.", "entry", "--match-radius-px", default="5"),
          Field("Показать детали по кадрам", "check", "--details")),
     ),
@@ -158,7 +164,7 @@ class Tools:
             ttk.Label(row, text=field.label, style="Field.TLabel").pack(anchor="w", pady=(0, 1))
             if field.kind == "choice":
                 widget = ttk.Combobox(row, textvariable=value, values=field.choices, state="readonly")
-            elif field.kind in ("points", "angles"):
+            elif field.kind in ("points", "series-values"):
                 widget = tk.Text(row, height=2, width=1, relief="flat", highlightthickness=1, undo=True)
             else:
                 widget = ttk.Entry(row, textvariable=value, width=10)
@@ -189,7 +195,7 @@ class Tools:
         command, _, _ = OPERATIONS[self.operation.get()]
         positional, options = [], []
         for field, variable, widget in self.fields:
-            if field.kind in ("points", "angles"):
+            if field.kind in ("points", "series-values"):
                 value = widget.get("1.0", "end").strip()
             else:
                 value = variable.get().strip()
@@ -201,7 +207,7 @@ class Tools:
                 if not field.optional:
                     raise ValueError(f"Заполните поле «{field.label}».")
                 continue
-            if field.kind in ("points", "angles"):
+            if field.kind in ("points", "series-values"):
                 for line in value.splitlines():
                     if line.strip():
                         values = line.split() if field.kind == "points" else [part.strip() for part in line.split(",")]

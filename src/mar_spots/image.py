@@ -8,6 +8,9 @@ import numpy as np
 from fabio.mar345image import Mar345Image
 
 
+DEFAULT_CENTER_RADIUS_PX = 10
+
+
 @dataclass(frozen=True)
 class DetectorImage:
     counts: np.ndarray

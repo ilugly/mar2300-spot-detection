@@ -4,6 +4,7 @@ import argparse
 from collections import Counter, defaultdict
 from collections.abc import Callable
 import json
+import re
 from math import dist, floor, isclose, isfinite
 from os.path import relpath
 from pathlib import Path
@@ -14,11 +15,16 @@ import numpy as np
 from .dataset import load_manifest, validate_frames
 from .drx import DrxFile, WAVELENGTH_TOLERANCE
 from .geometry import Geometry, calibrate_offset
-from .image import read_mar2300
+from .image import DEFAULT_CENTER_RADIUS_PX, read_mar2300
 
 
 def series_frames(directory: Path) -> list[Path]:
-    return sorted(path for path in directory.iterdir() if path.suffix.lower() == ".mar2300" and path.is_file())
+    def frame_order(path):
+        parts = re.split(r"(\d+)", path.name.casefold())
+        return [int(part) if i % 2 else part for i, part in enumerate(parts)], path.name
+
+    return sorted((path for path in directory.iterdir()
+                   if path.suffix.lower() == ".mar2300" and path.is_file()), key=frame_order)
 
 
 def detector_offset(args: argparse.Namespace) -> tuple[float, float]:
@@ -103,11 +109,14 @@ def inspect_drx(
 
 
 def scan_reflections(
-    source: Path, offset: tuple[float, float], find_spots: Callable[[np.ndarray], list[dict]],
+    source: Path | list[Path], offset: tuple[float, float], find_spots: Callable[[np.ndarray], list[dict]],
     *, on_frame: Callable[[Path, list[dict]], None] | None = None,
 ) -> tuple[DrxFile, list[dict]]:
     """Find candidates in one frame or series and convert them to DRX reflections."""
-    paths = series_frames(source) if source.is_dir() else [source]
+    if isinstance(source, Path):
+        paths = series_frames(source) if source.is_dir() else [source]
+    else:
+        paths = source
     if not paths:
         raise ValueError(f"No .mar2300 frames in {source}")
 
@@ -144,11 +153,20 @@ def scan_reflections(
 
 def detect_drx(
     source: Path, output: Path, offset: tuple[float, float], find_spots: Callable[[np.ndarray], list[dict]],
+    *, frame_range: tuple[int, int] | None = None,
 ) -> dict:
     """Find candidates in one frame or series and export one reflection list."""
     if output.exists():
         raise FileExistsError(f"Output already exists: {output}")
-    drx, frames = scan_reflections(source, offset, find_spots)
+    paths = series_frames(source) if source.is_dir() else [source]
+    if not paths:
+        raise ValueError(f"No .mar2300 frames in {source}")
+    if frame_range is not None:
+        first, last = frame_range
+        if not 1 <= first <= last <= len(paths):
+            raise ValueError(f"Expected 1 <= FIRST <= LAST <= {len(paths)}")
+        paths = paths[first - 1:last]
+    drx, frames = scan_reflections(paths, offset, find_spots)
     drx.write(output)
     return {
         "output": str(output),
@@ -176,6 +194,15 @@ def import_drx(args: argparse.Namespace) -> dict:
             raise ValueError(f"Invalid PHI range for {series!r}: {start} to {end}")
         phi_ranges[series] = (lower, upper)
 
+    offsets = {}
+    for series, dx, dy in args.series_offset_mm:
+        if series not in assignments or series in offsets:
+            raise ValueError(f"Expected one offset for an assigned series: {series!r}")
+        offset = (float(dx), float(dy))
+        if not all(map(isfinite, offset)):
+            raise ValueError(f"Expected finite detector offsets for {series!r}")
+        offsets[series] = offset
+
     rows = []
     summaries = {}
     for series, split in assignments.items():
@@ -184,7 +211,7 @@ def import_drx(args: argparse.Namespace) -> dict:
         if len(references) != 1:
             raise ValueError(f"Expected one DRX file in {directory}, found {len(references)}")
         report = inspect_drx(
-            directory, DrxFile.read(references[0]), (0, 0),
+            directory, DrxFile.read(references[0]), offsets.get(series, (0, 0)),
             verify_pixels=True, allow_missing=args.allow_missing, phi_range=phi_ranges.get(series),
         )
         mismatches = report["intensity_mismatches"]
@@ -209,6 +236,8 @@ def import_drx(args: argparse.Namespace) -> dict:
             "missing_reflections": report.get("missing_reflections", []),
             "max_vector_error_inverse_angstrom": report["max_vector_error_inverse_angstrom"],
         }
+        if series in offsets:
+            summaries[series]["offset_mm"] = offsets[series]
         if series in phi_ranges:
             summaries[series]["phi_range"] = report["phi_range"]
             summaries[series]["reflections_outside_phi_range"] = report["reflections_outside_phi_range"]
@@ -251,11 +280,17 @@ def main(argv: list[str] | None = None) -> int:
         "--phi-range", nargs=3, action="append", default=[], metavar=("SERIES", "FROM", "TO"),
         help="Include only this inclusive range of frame midpoint angles for the named series",
     )
+    importer.add_argument(
+        "--series-offset-mm", nargs=3, action="append", default=[], metavar=("SERIES", "DX", "DY"),
+        help="Detector offsets in millimeters for the named series",
+    )
     train = commands.add_parser("train", help="Train SpotCNN from annotated patches")
     train.add_argument("manifest", type=Path)
     train.add_argument("checkpoint", type=Path)
     train.add_argument("--epochs", type=int, default=12)
     train.add_argument("--seed", type=int, default=17)
+    train.add_argument("--init-checkpoint", type=Path, help="Start from existing SpotCNN weights")
+    train.add_argument("--learning-rate", type=float, default=0.001)
     evaluate = commands.add_parser("evaluate", help="Measure recall of recorded spots on complete frames")
     evaluate.add_argument("manifest", type=Path)
     evaluate.add_argument("checkpoint", type=Path)
@@ -267,6 +302,8 @@ def main(argv: list[str] | None = None) -> int:
     predict.add_argument("checkpoint", type=Path)
     detect = commands.add_parser("detect-drx", help="Detect spots and export one frame or a series as DRX")
     detect.add_argument("input", type=Path, help="A .mar2300 frame or a directory containing one series")
+    detect.add_argument("--frame-range", nargs=2, type=int, metavar=("FIRST", "LAST"),
+                        help="Inclusive 1-based positions in numeric filename order")
     detect.add_argument("checkpoint", type=Path)
     detect.add_argument("output", type=Path)
     for command in (train, evaluate, predict, detect):
@@ -274,6 +311,8 @@ def main(argv: list[str] | None = None) -> int:
     for command in (predict, detect):
         command.add_argument("--limit", type=int, default=25, help="Maximum candidates per frame")
     for command in (evaluate, predict, detect):
+        command.add_argument("--center-radius-px", type=int, default=DEFAULT_CENTER_RADIUS_PX,
+                             help="Exclude candidates within this radius of the frame center (default: 10 px)")
         command.add_argument("--min-score", type=float, default=0.0, help="Minimum model score, from 0 to 1")
         command.add_argument("--ranking", choices=("cnn", "contrast"), default="contrast" if command is detect else "cnn",
                              help="Rank by CNN score or include local contrast")
@@ -324,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "train":
                 result = learning.train(
                     load_manifest(args.manifest), args.checkpoint, args.epochs, args.device, args.seed,
+                    init_checkpoint=args.init_checkpoint, learning_rate=args.learning_rate,
                 )
             else:
                 model = learning.load_model(args.checkpoint, args.device)
@@ -332,17 +372,20 @@ def main(argv: list[str] | None = None) -> int:
                         model, load_manifest(args.manifest), args.split,
                         min_score=args.min_score, ranking=args.ranking,
                         match_radius=args.match_radius_px if args.match_radius_px is not None else learning.MATCH_RADIUS,
-                        details=args.details,
+                        details=args.details, center_radius_px=args.center_radius_px,
                     )
                 else:
                     def find_spots(counts):
                         return learning.predict(
                             model, counts, args.limit, min_score=args.min_score, ranking=args.ranking,
+                            center_radius_px=args.center_radius_px,
                         )
 
                     if args.command == "detect-drx":
-                        result = detect_drx(args.input, args.output, detector_offset(args), find_spots)
-                        result.update(ranking=args.ranking, min_score=args.min_score, limit=args.limit)
+                        result = detect_drx(args.input, args.output, detector_offset(args), find_spots,
+                                            frame_range=args.frame_range)
+                        result.update(ranking=args.ranking, min_score=args.min_score, limit=args.limit,
+                                      center_radius_px=args.center_radius_px)
                     else:
                         counts = read_mar2300(args.image).counts
                         result = {"image": str(args.image), "candidates": find_spots(counts)}

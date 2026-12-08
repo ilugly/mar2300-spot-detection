@@ -64,7 +64,7 @@ class GeometryTest(unittest.TestCase):
             annotated.touch()
             empty.touch()
             geometry = Geometry.from_image(self.image, (0, 0))
-            picked = geometry.reflection(0.5, 0.25, intensity=6)
+            picked = geometry.reflection(1.0, -0.5, intensity=6)
             DrxFile(0.999999, [picked, replace(picked, phi=91)]).write(series / "experiment.drx")
             other = replace(self.image, header={**self.image.header, "PHI_START": "88", "PHI_END": "90"})
             manifest = root / "frames.jsonl"
@@ -74,6 +74,7 @@ class GeometryTest(unittest.TestCase):
                     self.assertEqual(main([
                         "import-drx", str(root), str(manifest), "--train", series.name,
                         "--phi-range", series.name, "89", "90",
+                        "--series-offset-mm", series.name, "0.5", "-0.75",
                     ]), 0)
 
             frame, = load_manifest(manifest)
@@ -82,6 +83,7 @@ class GeometryTest(unittest.TestCase):
             summary = json.loads(report.getvalue())["series"][series.name]
             self.assertEqual(summary["frames"], 2)
             self.assertEqual(summary["reflections_outside_phi_range"], 1)
+            self.assertEqual(summary["offset_mm"], [0.5, -0.75])
 
     def test_detect_drx_uses_calibration_and_keeps_empty_frames(self):
         with TemporaryDirectory() as directory:
@@ -108,6 +110,21 @@ class GeometryTest(unittest.TestCase):
             self.assertEqual(report["reflections"], 1)
             self.assertEqual([item["reflections"] for item in report["frames"]], [1, 0])
             self.assertEqual(DrxFile.read(output).reflections, DrxFile.read(reference).reflections)
+
+    def test_frame_range_reads_only_selected_files_in_numeric_order(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("run10.mar2300", "run2.MAR2300", "run1.mar2300", "notes.txt"):
+                (root / name).touch()
+            output = root / "selected.drx"
+            with patch("mar_spots.cli.read_mar2300", return_value=self.image) as read:
+                for bounds in ((0, 1), (2, 1), (1, 4)):
+                    with self.assertRaises(ValueError):
+                        detect_drx(root, output, (0, 0), lambda _: [], frame_range=bounds)
+                read.assert_not_called()
+                report = detect_drx(root, output, (0, 0), lambda _: [], frame_range=(2, 2))
+                read.assert_called_once_with(root / "run2.MAR2300")
+            self.assertEqual(len(report["frames"]), 1)
 
     def test_detect_drx_rejects_mixed_wavelengths_without_writing_output(self):
         with TemporaryDirectory() as directory:

@@ -1,5 +1,6 @@
 from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -22,10 +23,10 @@ class ModelTest(unittest.TestCase):
             model.bias.zero_()
         counts = np.full((24, 24), 10, dtype=np.uint32)
         self.assertEqual(predict(model, counts, 10, min_score=0.51, ranking="contrast"), [])
-        counts[12, 12] = 100
+        counts[3, 3] = 100
         first, = predict(model, counts, 1, min_score=0.51, ranking="contrast")
-        self.assertLessEqual(abs(first["x"] - 12), 1)
-        self.assertLessEqual(abs(first["y"] - 12), 1)
+        self.assertLessEqual(abs(first["x"] - 3), 1)
+        self.assertLessEqual(abs(first["y"] - 3), 1)
 
     def test_evaluation_matches_close_points_and_only_counts_confirmed_false_positives(self):
         from mar_spots.learning import evaluate
@@ -35,7 +36,7 @@ class ModelTest(unittest.TestCase):
             Frame(Path("empty.mar2300"), "complete", "test", (), complete=True),
         ]
         candidates = [{"x": 11, "y": 10, "score": 0.95}, {"x": 7, "y": 10, "score": 0.9}]
-        image = DetectorImage(np.zeros((20, 20), dtype=np.uint32), {})
+        image = DetectorImage(np.zeros((32, 32), dtype=np.uint32), {})
         with patch("mar_spots.learning.read_mar2300", return_value=image), patch(
             "mar_spots.learning.predict", side_effect=[candidates, candidates[:1]],
         ):
@@ -44,6 +45,50 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(result["overall"]["false_positives_at_100"], 1)
         self.assertNotIn("false_positives_at_100", result["experiments"]["partial"])
         self.assertEqual(result["frame_results"][1]["false_positives"], candidates[:1])
+
+    def test_center_pixels_do_not_suppress_nearby_spots(self):
+        import torch
+        from mar_spots.learning import predict
+
+        model = torch.nn.Conv2d(1, 1, kernel_size=1)
+        with torch.no_grad():
+            model.weight.fill_(1)
+            model.bias.zero_()
+        for h, w in [(15, 17), (16, 18), (15, 18)]:
+            counts = np.zeros((h, w), dtype=np.uint32)
+            counts[(h-1)//2:h//2+1, (w-1)//2:w//2+1] = 1000
+            counts[h//2, w//2+1] = 10
+            points = predict(model, counts, 5, center_radius_px=0)
+            self.assertEqual([(p["x"], p["y"]) for p in points], [(w//2+1, h//2)])
+
+    def test_center_disk_is_excluded_before_neighbor_selection(self):
+        import torch
+        from mar_spots.learning import predict
+
+        model = torch.nn.Conv2d(1, 1, kernel_size=1)
+        with torch.no_grad():
+            model.weight.fill_(1)
+            model.bias.zero_()
+        counts = np.zeros((41, 41), dtype=np.uint32)
+        counts[20, 30] = 100
+        counts[20, 31] = 10
+        result = predict(model, counts, 2, center_radius_px=10)
+        self.assertEqual([(p["x"], p["y"]) for p in result], [(31, 20)])
+
+    def test_multiple_candidates_on_one_spot(self):
+        from mar_spots.learning import evaluate
+
+        frame = Frame(Path("frame.mar2300"), "series", "test",
+                      (Point(8, 8), Point(20, 20)), complete=True)
+        candidates = [{"x": x, "y": 8, "score": 0.9} for x in (4, 12, 16)]
+        image = DetectorImage(np.zeros((41, 41), dtype=np.uint32), {})
+        with patch("mar_spots.learning.read_mar2300", return_value=image), patch(
+            "mar_spots.learning.predict", return_value=candidates,
+        ):
+            report = evaluate(None, [frame], "test", details=True)
+        self.assertEqual(report["overall"]["recall_at_25"], 1)
+        self.assertEqual(report["overall"]["precision_on_complete_frames_at_25"], 2 / 3)
+        self.assertEqual(report["frame_results"][0]["false_positives"], candidates[2:])
 
     def test_synthetic_patches_can_train(self):
         import torch
@@ -75,3 +120,27 @@ class ModelTest(unittest.TestCase):
             self.assertEqual(logits.shape, target.shape)
             self.assertLess(spot_loss(logits, target, positive_weight=10).item(), initial)
             self.assertGreater(logits[target == 1].mean().item(), logits[target == 0].mean().item())
+
+    def test_training_starts_from_supplied_weights(self):
+        import torch
+
+        from mar_spots.learning import load_model, train
+        from mar_spots.model import SpotCNN
+
+        torch.set_num_threads(1)
+        frame = Frame(Path("example.mar2300"), "series", "train", (Point(12, 16),))
+        image = DetectorImage(np.ones((32, 32), dtype=np.uint32), {})
+        initial = SpotCNN()
+        with torch.no_grad():
+            for parameter in initial.parameters():
+                parameter.fill_(0.25)
+
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "initial.pt"
+            output = Path(directory) / "adapted.pt"
+            torch.save(initial.state_dict(), source)
+            with patch("mar_spots.learning.read_mar2300", return_value=image):
+                train([frame], output, 1, "cpu", 17, init_checkpoint=source, learning_rate=1e-12)
+            adapted = load_model(output, "cpu")
+        for before, after in zip(initial.parameters(), adapted.parameters()):
+            torch.testing.assert_close(before, after, rtol=0, atol=0)

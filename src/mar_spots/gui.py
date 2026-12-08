@@ -15,7 +15,7 @@ from PIL import Image, ImageTk
 
 from .cli import detector_offset, scan_reflections, series_frames
 from .gui_tools import Tools
-from .image import read_mar2300
+from .image import DEFAULT_CENTER_RADIUS_PX, read_mar2300
 
 BACKGROUND = "#11161f"
 SURFACE = "#1b2330"
@@ -158,6 +158,7 @@ class App:
         configure_styles(root)
 
         self.source = None
+        self.series = []
         self.frames = []
         self.candidates = {}
         self.drx = None
@@ -176,6 +177,7 @@ class App:
         self.model_name = tk.StringVar(value=str(checkpoint) if checkpoint else "")
         self.limit = tk.StringVar(value="25")
         self.min_score = tk.StringVar(value="0")
+        self.center_radius = tk.StringVar(value=str(DEFAULT_CENTER_RADIUS_PX))
         self.ranking = tk.StringVar(value=next(iter(RANKINGS)))
         self.device = tk.StringVar(value="cpu")
         self.calibration = tk.StringVar()
@@ -228,6 +230,15 @@ class App:
         self.preview_choice.pack(fill="x", pady=(9, 7))
         self.preview_choice.bind("<<ComboboxSelected>>", self.select_frame)
 
+        self.range_row = ttk.Frame(viewer)
+        self.range_fields = []
+        for label in ("С кадра", "По кадр"):
+            ttk.Label(self.range_row, text=label).pack(side="left", padx=(0, 4))
+            box = ttk.Combobox(self.range_row, width=12, state="readonly")
+            box.pack(side="left", fill="x", expand=True, padx=(0, 4))
+            box.bind("<<ComboboxSelected>>", self.select_range)
+            self.range_fields.append(box)
+
         self.canvas = tk.Canvas(viewer, background=VIEW, highlightthickness=0, width=1, height=1)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", self.draw)
@@ -260,6 +271,8 @@ class App:
         self.parameter(settings, 0, 1, "Мин. оценка (0–1)", self.min_score)
         self.parameter(settings, 2, 0, "Ранжирование", self.ranking, tuple(RANKINGS))
         self.parameter(settings, 2, 1, "Устройство", self.device, ("cpu", "cuda", "mps"))
+
+        self.parameter(settings, 4, 0, "Радиус исключения центра, пикс.", self.center_radius)
 
         ttk.Label(form, text="Калибровка детектора (JSON, если есть)", style="Field.TLabel").pack(anchor="w", pady=(4, 0))
         self.path_entry(form, self.calibration, (("Калибровка", "*.json"), ("Все файлы", "*")))
@@ -343,12 +356,28 @@ class App:
             self.error("Не удалось открыть источник", exc)
             return
         self.source = path
-        self.frames = frames
+        self.series = frames
+        self.range_row.pack_forget()
+        for box, index in zip(self.range_fields, (0, len(frames) - 1)):
+            box.configure(values=[frame.name for frame in frames])
+            box.current(index)
+        if path.is_dir():
+            self.range_row.pack(before=self.canvas, fill="x", pady=(0, 6))
         suffix = f"  •  кадров в серии: {len(frames)}" if path.is_dir() else ""
         self.source_name.set(path.name + suffix)
+        self.select_range()
+
+    def select_range(self, event=None):
+        start, end = self.range_fields
+        if start.current() > end.current():
+            if event is None or event.widget is start:
+                end.current(start.current())
+            else:
+                start.current(end.current())
+        self.frames = self.series[start.current():end.current() + 1]
         self.drx = self.saved_to = None
         self.candidates = {}
-        self.preview_choice.configure(values=[frame.name for frame in frames])
+        self.preview_choice.configure(values=[frame.name for frame in self.frames])
         self.preview_choice.current(0)
         self.result_info.set("Кандидаты появятся после поиска")
         self.select_frame()
@@ -454,14 +483,15 @@ class App:
             canvas.create_text(12, height - 13, text=note, fill=INK, anchor="w")
 
     def detect(self):
-        source = self.source
+        paths = self.frames.copy()
         try:
             limit = int(self.limit.get())
             min_score = float(self.min_score.get().replace(",", "."))
-            if limit < 1 or not 0 <= min_score <= 1:
+            center_radius = int(self.center_radius.get())
+            if center_radius < 0 or limit < 1 or not 0 <= min_score <= 1:
                 raise ValueError
         except ValueError:
-            self.error("Проверьте параметры поиска", "Лимит должен быть целым числом от 1, оценка — числом от 0 до 1.")
+            self.error("Проверьте параметры поиска", "Лимит должен быть целым числом от 1, оценка — числом от 0 до 1, радиус — целым числом от 0.")
             return
         model_name = self.model_name.get().strip()
         checkpoint = Path(model_name).expanduser()
@@ -472,7 +502,7 @@ class App:
         calibration = Path(calibration_name).expanduser() if calibration_name else None
         ranking = RANKINGS[self.ranking.get()]
         device = self.device.get()
-        total = len(self.frames)
+        total = len(paths)
 
         def work(post):
             try:
@@ -494,8 +524,9 @@ class App:
                 post(lambda: self.show_progress(done, total, path.name))
 
             drx, frames = scan_reflections(
-                source, offset,
-                lambda counts: learning.predict(model, counts, limit, min_score=min_score, ranking=ranking),
+                paths, offset,
+                lambda counts: learning.predict(model, counts, limit, min_score=min_score, ranking=ranking,
+                                                center_radius_px=center_radius),
                 on_frame=on_frame,
             )
             return drx, frames, candidates
@@ -555,6 +586,8 @@ class App:
         messagebox.showerror(title, details, parent=self.root)
 
     def update_actions(self):
+        for box in self.range_fields:
+            box.configure(state="disabled" if self.busy else "readonly")
         self.preview_choice.configure(state="readonly" if self.frames and not self.busy else "disabled")
         for button, ready in ((self.detect_button, self.source),
                               (self.save_button, self.drx), (self.folder_button, self.saved_to)):
