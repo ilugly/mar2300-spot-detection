@@ -159,9 +159,12 @@ def predict(
         raise ValueError("Minimum score must be between 0 and 1")
     if ranking not in RANKINGS:
         raise ValueError(f"Unknown candidate ranking: {ranking}")
+    height, width = counts.shape
+    cy, cx = (height - 1) / 2, (width - 1) / 2
+    if center_radius_px >= hypot(cx, cy):
+        return []
     device = next(model.parameters()).device
     image = torch.from_numpy(_normalize(counts))[None, None].to(device)
-    height, width = counts.shape
     scores = torch.empty_like(image)
     # Three padded 3×3 convolutions need a three-pixel halo at tile seams.
     for top in range(0, height, 256):
@@ -177,7 +180,6 @@ def predict(
     scores[:, :, (height - 1) // 2:height // 2 + 1, (width - 1) // 2:width // 2 + 1] = -torch.inf
     if center_radius_px:
         # Only allocate the small rectangle surrounding the excluded disk.
-        cy, cx = (height - 1) / 2, (width - 1) / 2
         top, left = max(0, height // 2 - center_radius_px), max(0, width // 2 - center_radius_px)
         bottom = min(height, int(cy) + center_radius_px + 1)
         right = min(width, int(cx) + center_radius_px + 1)

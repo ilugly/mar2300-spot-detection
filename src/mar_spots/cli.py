@@ -312,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--limit", type=int, default=25, help="Maximum candidates per frame")
     for command in (evaluate, predict, detect):
         command.add_argument("--center-radius-px", type=int, default=DEFAULT_CENTER_RADIUS_PX,
-                             help="Exclude candidates within this radius of the frame center (default: 10 px)")
+                             help="Exclude candidates within this radius of the frame center (default: %(default)s px)")
         command.add_argument("--min-score", type=float, default=0.0, help="Minimum model score, from 0 to 1")
         command.add_argument("--ranking", choices=("cnn", "contrast"), default="contrast" if command is detect else "cnn",
                              help="Rank by CNN score or include local contrast")

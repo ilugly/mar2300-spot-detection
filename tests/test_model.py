@@ -22,9 +22,9 @@ class ModelTest(unittest.TestCase):
             model.weight.zero_()
             model.bias.zero_()
         counts = np.full((24, 24), 10, dtype=np.uint32)
-        self.assertEqual(predict(model, counts, 10, min_score=0.51, ranking="contrast"), [])
+        self.assertEqual(predict(model, counts, 10, min_score=0.51, ranking="contrast", center_radius_px=0), [])
         counts[3, 3] = 100
-        first, = predict(model, counts, 1, min_score=0.51, ranking="contrast")
+        first, = predict(model, counts, 1, min_score=0.51, ranking="contrast", center_radius_px=0)
         self.assertLessEqual(abs(first["x"] - 3), 1)
         self.assertLessEqual(abs(first["y"] - 3), 1)
 
@@ -74,6 +74,20 @@ class ModelTest(unittest.TestCase):
         counts[20, 31] = 10
         result = predict(model, counts, 2, center_radius_px=10)
         self.assertEqual([(p["x"], p["y"]) for p in result], [(31, 20)])
+
+    def test_default_radius_masks_the_center_halo_and_keeps_a_weak_spot_outside(self):
+        import torch
+        from mar_spots.learning import predict
+
+        model = torch.nn.Conv2d(1, 1, kernel_size=1)
+        with torch.no_grad():
+            model.weight.fill_(1)
+            model.bias.zero_()
+        counts = np.zeros((121, 121), dtype=np.uint32)
+        counts[60, 110] = 1000
+        counts[60, 111] = 10
+        self.assertEqual([(p["x"], p["y"]) for p in predict(model, counts, 2)], [(111, 60)])
+        self.assertEqual(predict(model, counts, 2, center_radius_px=100), [])
 
     def test_multiple_candidates_on_one_spot(self):
         from mar_spots.learning import evaluate

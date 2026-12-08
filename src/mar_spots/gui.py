@@ -206,6 +206,9 @@ class App:
         pages.add(tools_page, text="Инструменты")
         self.build_detection(detect_page)
         self.tools = Tools(tools_page, self.task, self.set_status, self.controls)
+        for setting in (self.model_name, self.limit, self.min_score, self.center_radius,
+                        self.ranking, self.device, self.calibration):
+            setting.trace_add("write", self.settings_changed)
 
         def run_detection(_event):
             if pages.select() == str(detect_page):
@@ -252,7 +255,7 @@ class App:
         side.grid(row=0, column=1, sticky="nsew")
         form = ttk.Frame(side, style="Card.TFrame", padding=12)
         form.pack(fill="x")
-        ttk.Label(form, text="Настройки поиска", style="Title.TLabel").pack(anchor="w", pady=(0, 7))
+        ttk.Label(form, text="Поиск", style="Title.TLabel").pack(anchor="w", pady=(0, 7))
         ttk.Label(form, textvariable=self.source_name, wraplength=332).pack(anchor="w")
         source_buttons = ttk.Frame(form)
         source_buttons.pack(fill="x", pady=(5, 8))
@@ -262,23 +265,15 @@ class App:
             self.controls.append((button, "normal"))
 
         ttk.Label(form, text="Файл весов модели", style="Field.TLabel").pack(anchor="w")
-        self.path_entry(form, self.model_name, (("Веса PyTorch", "*.pt *.pth"), ("Все файлы", "*")))
-        settings = ttk.Frame(form)
-        settings.pack(fill="x")
-        for column in range(2):
-            settings.columnconfigure(column, weight=1, uniform="parameters")
-        self.parameter(settings, 0, 0, "Кандидатов на кадр", self.limit)
-        self.parameter(settings, 0, 1, "Мин. оценка (0–1)", self.min_score)
-        self.parameter(settings, 2, 0, "Ранжирование", self.ranking, tuple(RANKINGS))
-        self.parameter(settings, 2, 1, "Устройство", self.device, ("cpu", "cuda", "mps"))
-
-        self.parameter(settings, 4, 0, "Радиус исключения центра, пикс.", self.center_radius)
-
-        ttk.Label(form, text="Калибровка детектора (JSON, если есть)", style="Field.TLabel").pack(anchor="w", pady=(4, 0))
-        self.path_entry(form, self.calibration, (("Калибровка", "*.json"), ("Все файлы", "*")))
-
-        self.detect_button = ttk.Button(form, text="Найти пятна", style="Primary.TButton", command=self.detect)
-        self.detect_button.pack(fill="x", pady=(3, 0))
+        self.controls.extend(self.path_entry(
+            form, self.model_name, (("Веса PyTorch", "*.pt *.pth"), ("Все файлы", "*"))))
+        search_actions = ttk.Frame(form)
+        search_actions.pack(fill="x", pady=(3, 0))
+        self.settings_button = ttk.Button(search_actions, text="Параметры…", command=self.configure_search)
+        self.settings_button.pack(side="left", padx=(0, 8))
+        self.controls.append((self.settings_button, "normal"))
+        self.detect_button = ttk.Button(search_actions, text="Найти пятна", style="Primary.TButton", command=self.detect)
+        self.detect_button.pack(side="left", fill="x", expand=True)
 
         results = ttk.Frame(side, style="Card.TFrame", padding=12)
         results.pack(fill="both", expand=True, pady=(10, 0))
@@ -315,24 +310,72 @@ class App:
         else:
             widget = ttk.Entry(parent, textvariable=value, width=16)
         widget.grid(row=row + 1, column=column, sticky="ew", padx=(0, 8), pady=(0, 6))
-        self.controls.append((widget, "readonly" if choices else "normal"))
 
     def path_entry(self, parent, value, filetypes):
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=(3, 8))
         entry = ttk.Entry(row, textvariable=value, width=24)
         entry.pack(side="left", fill="x", expand=True)
-        self.root.after_idle(lambda: entry.xview_moveto(1))
+        entry.after_idle(lambda: entry.xview_moveto(1))
 
         def browse():
-            path = filedialog.askopenfilename(parent=self.root, filetypes=filetypes)
+            path = filedialog.askopenfilename(parent=parent.winfo_toplevel(), filetypes=filetypes)
             if path:
                 value.set(path)
                 entry.xview_moveto(1)
 
         button = ttk.Button(row, text="Обзор…", command=browse)
         button.pack(side="right", padx=(6, 0))
-        self.controls.extend(((entry, "normal"), (button, "normal")))
+        return (entry, "normal"), (button, "normal")
+
+    def configure_search(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Параметры поиска")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        form = ttk.Frame(dialog, padding=16)
+        form.pack(fill="both", expand=True)
+
+        fields = (
+            (self.limit, "Кандидатов на кадр", ()),
+            (self.min_score, "Мин. оценка (0–1)", ()),
+            (self.ranking, "Ранжирование", tuple(RANKINGS)),
+            (self.device, "Устройство", ("cpu", "cuda", "mps")),
+            (self.center_radius, "Радиус исключения центра, пикс.", ()),
+        )
+        values = [tk.StringVar(dialog, value=setting.get()) for setting, _, _ in fields]
+        limit, min_score, _, _, center_radius = values
+        settings = ttk.Frame(form)
+        settings.pack(fill="x")
+        for column in range(2):
+            settings.columnconfigure(column, weight=1)
+        for index, ((_, title, choices), value) in enumerate(zip(fields, values)):
+            self.parameter(settings, 2 * (index // 2), index % 2, title, value, choices)
+
+        ttk.Label(form, text="Калибровка детектора (JSON, если есть)", style="Field.TLabel").pack(anchor="w")
+        calibration = tk.StringVar(dialog, value=self.calibration.get())
+        self.path_entry(form, calibration, (("Калибровка", "*.json"), ("Все файлы", "*")))
+
+        def apply(_event=None):
+            try:
+                self.search_numbers(limit.get(), min_score.get(), center_radius.get())
+            except ValueError as exc:
+                messagebox.showerror("Проверьте параметры поиска", str(exc), parent=dialog)
+                return
+            for setting, edit in zip([field[0] for field in fields] + [self.calibration], values + [calibration]):
+                if setting.get() != edit.get():
+                    setting.set(edit.get())
+            dialog.destroy()
+
+        actions = ttk.Frame(form)
+        actions.pack(fill="x", pady=(4, 0))
+        ttk.Button(actions, text="Применить", style="Primary.TButton", command=apply).pack(side="right")
+        ttk.Button(actions, text="Отмена", command=dialog.destroy).pack(side="right", padx=(0, 8))
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.bind("<Return>", apply)
+        dialog.wait_visibility()
+        dialog.grab_set()
+        dialog.focus_set()
 
     def choose_image(self):
         path = filedialog.askopenfilename(parent=self.root,
@@ -375,12 +418,24 @@ class App:
             else:
                 start.current(end.current())
         self.frames = self.series[start.current():end.current() + 1]
-        self.drx = self.saved_to = None
-        self.candidates = {}
+        self.clear_results("Кандидаты появятся после поиска")
         self.preview_choice.configure(values=[frame.name for frame in self.frames])
         self.preview_choice.current(0)
-        self.result_info.set("Кандидаты появятся после поиска")
         self.select_frame()
+
+    def clear_results(self, message):
+        self.drx = self.saved_to = None
+        self.candidates = {}
+        self.zoom.set(False)
+        self.update_table()
+        self.draw()
+        self.result_info.set(message)
+        self.update_actions()
+
+    def settings_changed(self, *_):
+        if self.drx is not None:
+            self.clear_results("Параметры изменились. Запустите поиск заново.")
+            self.set_status("Запустите поиск с новыми параметрами.")
 
     def select_frame(self, _event=None):
         index = self.preview_choice.current()
@@ -396,7 +451,7 @@ class App:
         def loaded(preview):
             self.preview = preview
             self.frame_info.set(f"{path.name}  •  {preview.width} × {preview.height} пикс.")
-            self.set_status("Кадр открыт." if self.drx else "Кадр открыт. Выберите веса модели и нажмите «Найти пятна».")
+            self.set_status("Кадр открыт." if self.drx is not None else "Кадр открыт. Нажмите «Найти пятна».")
             self.draw()
 
         def failed():
@@ -482,16 +537,26 @@ class App:
             canvas.create_rectangle(0, height - 26, width, height, fill=VIEW, outline="")
             canvas.create_text(12, height - 13, text=note, fill=INK, anchor="w")
 
-    def detect(self):
-        paths = self.frames.copy()
+    @staticmethod
+    def search_numbers(limit, min_score, center_radius):
         try:
-            limit = int(self.limit.get())
-            min_score = float(self.min_score.get().replace(",", "."))
-            center_radius = int(self.center_radius.get())
+            limit = int(limit)
+            min_score = float(min_score.replace(",", "."))
+            center_radius = int(center_radius)
             if center_radius < 0 or limit < 1 or not 0 <= min_score <= 1:
                 raise ValueError
         except ValueError:
-            self.error("Проверьте параметры поиска", "Лимит должен быть целым числом от 1, оценка — числом от 0 до 1, радиус — целым числом от 0.")
+            raise ValueError("Лимит должен быть целым числом от 1, оценка — числом от 0 до 1, "
+                             "радиус — целым числом от 0.") from None
+        return limit, min_score, center_radius
+
+    def detect(self):
+        paths = self.frames.copy()
+        try:
+            limit, min_score, center_radius = self.search_numbers(
+                self.limit.get(), self.min_score.get(), self.center_radius.get())
+        except ValueError as exc:
+            self.error("Проверьте параметры поиска", exc)
             return
         model_name = self.model_name.get().strip()
         checkpoint = Path(model_name).expanduser()
@@ -542,7 +607,9 @@ class App:
             self.set_status("Поиск завершён. Сохраните результат в DRX." if count else
                             "Кандидатов нет. DRX будет содержать только длину волны.")
 
-        self.task(work, finished, "Загрузка модели…")
+        self.clear_results("Поиск пятен…")
+        self.task(work, finished, "Загрузка модели…",
+                  lambda: self.result_info.set("Поиск не завершён. Запустите его заново."))
 
     def show_progress(self, done, total, name):
         self.progress.stop()
@@ -568,7 +635,7 @@ class App:
             return
         self.saved_to = Path(path)
         self.update_actions()
-        self.set_status(f"DRX сохранён  •  {path}")
+        self.set_status(f"DRX сохранён  •  {self.saved_to.name}")
 
     def open_result(self):
         try:
@@ -624,7 +691,7 @@ class App:
                     payload()
                     continue
                 self.progress.stop()
-                self.progress.configure(value=0)
+                self.progress.configure(mode="determinate", value=0)
                 self.busy = False
                 for widget, state in self.controls:
                     widget.configure(state=state)

@@ -8,7 +8,7 @@ import numpy as np
 from fabio.mar345image import Mar345Image
 
 
-DEFAULT_CENTER_RADIUS_PX = 10
+DEFAULT_CENTER_RADIUS_PX = 50
 
 
 @dataclass(frozen=True)
