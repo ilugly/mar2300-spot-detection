@@ -111,6 +111,7 @@ def inspect_drx(
 def scan_reflections(
     source: Path | list[Path], offset: tuple[float, float], find_spots: Callable[[np.ndarray], list[dict]],
     *, on_frame: Callable[[Path, list[dict]], None] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> tuple[DrxFile, list[dict]]:
     """Find candidates in one frame or series and convert them to DRX reflections."""
     if isinstance(source, Path):
@@ -125,6 +126,8 @@ def scan_reflections(
     reflections = []
     frames = []
     for path in paths:
+        if check_cancelled is not None:
+            check_cancelled()
         image = read_mar2300(path)
         try:
             geometry = Geometry.from_image(image, offset)
@@ -140,6 +143,8 @@ def scan_reflections(
         seen_phi.add(phi)
 
         candidates = find_spots(image.counts)
+        if check_cancelled is not None:
+            check_cancelled()
         for candidate in candidates:
             x = candidate["x"] + 1
             y = geometry.height - candidate["y"]
@@ -148,6 +153,8 @@ def scan_reflections(
         if on_frame is not None:
             on_frame(path, candidates)
 
+    if check_cancelled is not None:
+        check_cancelled()
     return DrxFile(wavelength, reflections), frames
 
 

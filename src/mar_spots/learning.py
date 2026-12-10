@@ -1,6 +1,7 @@
 """Train the spot detector and rank candidate centers on complete frames."""
 
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from math import hypot, isfinite
 from pathlib import Path
 
@@ -149,7 +150,7 @@ def _local_contrast(log_counts: torch.Tensor, valid: torch.Tensor) -> torch.Tens
 @torch.inference_mode()
 def predict(
     model: SpotCNN, counts: np.ndarray, limit: int, *, min_score: float = 0.0, ranking: str = "cnn",
-    center_radius_px: int = DEFAULT_CENTER_RADIUS_PX,
+    center_radius_px: int = DEFAULT_CENTER_RADIUS_PX, check_cancelled: Callable[[], None] | None = None,
 ) -> list[dict]:
     if center_radius_px < 0:
         raise ValueError("Center exclusion radius must be nonnegative")
@@ -163,15 +164,21 @@ def predict(
     cy, cx = (height - 1) / 2, (width - 1) / 2
     if center_radius_px >= hypot(cx, cy):
         return []
+    if check_cancelled is not None:
+        check_cancelled()
     device = next(model.parameters()).device
     image = torch.from_numpy(_normalize(counts))[None, None].to(device)
     scores = torch.empty_like(image)
     # Three padded 3×3 convolutions need a three-pixel halo at tile seams.
     for top in range(0, height, 256):
+        if check_cancelled is not None:
+            check_cancelled()
         bottom = min(top + 256, height)
         start, stop = max(0, top - 3), min(height, bottom + 3)
         tile_scores = model(image[:, :, start:stop])
         scores[:, :, top:bottom] = tile_scores[:, :, top - start:bottom - start]
+    if check_cancelled is not None:
+        check_cancelled()
     valid = image > 0
     if ranking == "contrast":
         scores += _local_contrast(image * 5, valid)

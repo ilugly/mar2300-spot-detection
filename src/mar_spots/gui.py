@@ -2,11 +2,12 @@
 
 import argparse
 from collections.abc import Callable
+from concurrent.futures import CancelledError
 from pathlib import Path
 from queue import Empty, Queue
 import subprocess
 import sys
-from threading import Thread
+from threading import Event, Thread
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -166,8 +167,10 @@ class App:
         self.preview = None
         self.photo = None
         self.markers = {}
+        self.show_markers = True
         self.selection = None
         self.busy = False
+        self.cancel_event = None
         self.controls = []
 
         self.frame_name = tk.StringVar()
@@ -176,7 +179,7 @@ class App:
         self.source_name = tk.StringVar(value="Источник не выбран")
         self.model_name = tk.StringVar(value=str(checkpoint) if checkpoint else "")
         self.limit = tk.StringVar(value="25")
-        self.min_score = tk.StringVar(value="0")
+        self.min_score = tk.StringVar(value="0.9")
         self.center_radius = tk.StringVar(value=str(DEFAULT_CENTER_RADIUS_PX))
         self.ranking = tk.StringVar(value=next(iter(RANKINGS)))
         self.device = tk.StringVar(value="cpu")
@@ -196,6 +199,8 @@ class App:
         self.status_label.pack(side="left")
         self.progress = ttk.Progressbar(footer, length=152)
         self.progress.pack(side="right")
+        self.cancel_button = ttk.Button(footer, text="Отменить прогон", command=self.cancel_detection)
+        self.cancel_button.pack(side="right", padx=(0, 8))
 
         pages = ttk.Notebook(app)
         pages.pack(fill="both", expand=True)
@@ -229,8 +234,17 @@ class App:
         self.crop = ttk.Checkbutton(preview_bar, text="Фрагмент", variable=self.zoom, command=self.draw)
         self.crop.pack(side="right")
         self.crop.state(["disabled"])
-        self.preview_choice = ttk.Combobox(viewer, textvariable=self.frame_name, state="disabled", width=35)
-        self.preview_choice.pack(fill="x", pady=(9, 7))
+        self.markers_button = ttk.Button(preview_bar, text="Скрыть метки", command=self.toggle_markers)
+        self.markers_button.pack(side="right", padx=(0, 8))
+
+        frame_navigation = ttk.Frame(viewer)
+        frame_navigation.pack(fill="x", pady=(9, 7))
+        self.previous_frame = ttk.Button(frame_navigation, text="←", width=3, command=lambda: self.step_frame(-1))
+        self.previous_frame.pack(side="left", padx=(0, 5))
+        self.next_frame = ttk.Button(frame_navigation, text="→", width=3, command=lambda: self.step_frame(1))
+        self.next_frame.pack(side="right", padx=(5, 0))
+        self.preview_choice = ttk.Combobox(frame_navigation, textvariable=self.frame_name, state="disabled", width=25)
+        self.preview_choice.pack(fill="x", expand=True)
         self.preview_choice.bind("<<ComboboxSelected>>", self.select_frame)
 
         self.range_row = ttk.Frame(viewer)
@@ -437,6 +451,12 @@ class App:
             self.clear_results("Параметры изменились. Запустите поиск заново.")
             self.set_status("Запустите поиск с новыми параметрами.")
 
+    def step_frame(self, step):
+        target = self.preview_choice.current() + step
+        if not self.busy and 0 <= target < len(self.frames):
+            self.preview_choice.current(target)
+            self.select_frame()
+
     def select_frame(self, _event=None):
         index = self.preview_choice.current()
         if index < 0:
@@ -495,6 +515,11 @@ class App:
             self.zoom.set(True)
             self.draw()
 
+    def toggle_markers(self):
+        self.show_markers = not self.show_markers
+        self.markers_button.configure(text="Скрыть метки" if self.show_markers else "Показать метки")
+        self.draw()
+
     def draw(self, _event=None):
         canvas = self.canvas
         width, height = canvas.winfo_width(), canvas.winfo_height()
@@ -521,7 +546,7 @@ class App:
         self.photo = ImageTk.PhotoImage(resized, master=self.root)
         x0, y0 = (width - target[0]) / 2, (height - target[1]) / 2
         canvas.create_image(x0, y0, image=self.photo, anchor="nw")
-        for index, point in enumerate(points):
+        for index, point in enumerate(points if self.show_markers else ()):
             local_x, local_y = point["x"] - left, point["y"] - top
             if not (0 <= local_x < preview.width and 0 <= local_y < preview.height):
                 continue
@@ -551,6 +576,8 @@ class App:
         return limit, min_score, center_radius
 
     def detect(self):
+        if self.busy or not self.frames:
+            return
         paths = self.frames.copy()
         try:
             limit, min_score, center_radius = self.search_numbers(
@@ -568,18 +595,26 @@ class App:
         ranking = RANKINGS[self.ranking.get()]
         device = self.device.get()
         total = len(paths)
+        cancel_event = Event()
+
+        def check_cancelled():
+            if cancel_event.is_set():
+                raise CancelledError
 
         def work(post):
+            check_cancelled()
             try:
                 from . import learning
             except ModuleNotFoundError as exc:
                 if exc.name != "torch":
                     raise
                 raise ValueError("Установите зависимости модели командой python -m pip install '.[ml]'.") from exc
+            check_cancelled()
             if ((device == "cuda" and not learning.torch.cuda.is_available())
                     or (device == "mps" and not learning.torch.backends.mps.is_available())):
                 raise ValueError(f"Устройство {device} недоступно. Выберите cpu.")
             offset = detector_offset(argparse.Namespace(calibration=calibration, offset_mm=(0, 0)))
+            check_cancelled()
             model = learning.load_model(checkpoint, device)
             candidates = {}
 
@@ -591,8 +626,8 @@ class App:
             drx, frames = scan_reflections(
                 paths, offset,
                 lambda counts: learning.predict(model, counts, limit, min_score=min_score, ranking=ranking,
-                                                center_radius_px=center_radius),
-                on_frame=on_frame,
+                                                center_radius_px=center_radius, check_cancelled=check_cancelled),
+                on_frame=on_frame, check_cancelled=check_cancelled,
             )
             return drx, frames, candidates
 
@@ -607,9 +642,20 @@ class App:
             self.set_status("Поиск завершён. Сохраните результат в DRX." if count else
                             "Кандидатов нет. DRX будет содержать только длину волны.")
 
+        def cancelled():
+            self.result_info.set("Поиск отменён. Можно запустить его заново.")
+            self.set_status("Поиск отменён.")
+
         self.clear_results("Поиск пятен…")
         self.task(work, finished, "Загрузка модели…",
-                  lambda: self.result_info.set("Поиск не завершён. Запустите его заново."))
+                  lambda: self.result_info.set("Поиск не завершён. Запустите его заново."),
+                  cancel_event=cancel_event, on_cancel=cancelled)
+
+    def cancel_detection(self):
+        if self.cancel_event is not None and not self.cancel_event.is_set():
+            self.cancel_event.set()
+            self.update_actions()
+            self.set_status("Остановка поиска…")
 
     def show_progress(self, done, total, name):
         self.progress.stop()
@@ -655,15 +701,25 @@ class App:
     def update_actions(self):
         for box in self.range_fields:
             box.configure(state="disabled" if self.busy else "readonly")
-        self.preview_choice.configure(state="readonly" if self.frames and not self.busy else "disabled")
+        can_browse = bool(self.frames) and not self.busy
+        index = self.preview_choice.current()
+        self.preview_choice.configure(state="readonly" if can_browse else "disabled")
+        self.previous_frame.configure(state="normal" if can_browse and index > 0 else "disabled")
+        self.next_frame.configure(state="normal" if can_browse and 0 <= index < len(self.frames) - 1 else "disabled")
+        can_toggle_markers = self.preview is not None and bool(self.visible_points())
+        self.markers_button.configure(state="normal" if can_toggle_markers else "disabled")
+        can_cancel = self.cancel_event is not None and not self.cancel_event.is_set()
+        self.cancel_button.configure(state="normal" if can_cancel else "disabled")
         for button, ready in ((self.detect_button, self.source),
                               (self.save_button, self.drx), (self.folder_button, self.saved_to)):
             button.configure(state="normal" if ready is not None and not self.busy else "disabled")
 
-    def task(self, work, success, status, failure=None):
+    def task(self, work, success, status, failure=None, *,
+             cancel_event: Event | None = None, on_cancel: Callable[[], None] | None = None):
         if self.busy:
             return
         self.busy = True
+        self.cancel_event = cancel_event
         self.update_actions()
         for widget, _state in self.controls:
             widget.configure(state="disabled")
@@ -687,15 +743,21 @@ class App:
                 except Empty:
                     self.root.after(45, poll)
                     return
+                cancelled = cancel_event is not None and cancel_event.is_set()
                 if kind == "progress":
-                    payload()
+                    if not cancelled:
+                        payload()
                     continue
                 self.progress.stop()
                 self.progress.configure(mode="determinate", value=0)
                 self.busy = False
+                self.cancel_event = None
                 for widget, state in self.controls:
                     widget.configure(state=state)
-                if kind == "error":
+                if cancelled:
+                    if on_cancel is not None:
+                        on_cancel()
+                elif kind == "error":
                     if failure is not None:
                         failure()
                     self.error("Операция не выполнена", payload)
