@@ -1,0 +1,8 @@
+**
+!pyproject.toml
+!packaging/linux/**
+!tests/*.py
+!src/mar_spots/*.py
+!src/mar_spots/example.mar2300
+!src/mar_spots/spotcnn.pt
+!src/mar_spots/app-icon.png

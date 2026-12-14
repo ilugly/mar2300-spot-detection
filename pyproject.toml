@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mar2300-spot-detection"
+version = "1.0.0"
+description = "Local spot detection on MAR2300 detector images"
+requires-python = ">=3.11"
+dependencies = ["fabio>=2024.9", "numpy>=1.26", "Pillow>=10"]
+
+[project.optional-dependencies]
+ml = ["torch>=2.5"]
+
+[project.scripts]
+mar-spots = "mar_spots.cli:main"
+
+[project.gui-scripts]
+mar-spots-gui = "mar_spots.gui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mar_spots = ["app-icon.png", "spotcnn.pt", "example.mar2300"]

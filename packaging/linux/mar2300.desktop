@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MAR2300
+Comment=Find diffraction spots on MAR2300 detector frames
+Comment[ru]=Поиск дифракционных пятен и экспорт в DRX
+Exec=/opt/mar2300/mar2300 %f
+Icon=mar2300
+Terminal=false
+Categories=Science;Physics;
+StartupWMClass=MAR2300

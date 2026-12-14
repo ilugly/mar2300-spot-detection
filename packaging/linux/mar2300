@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+base=$(dirname "$(readlink -f "$0")")
+if [ -d "$base/tcltk" ]; then
+    export TCL_LIBRARY="$base/tcltk/tcl8.6" TK_LIBRARY="$base/tcltk/tk8.6"
+    export LD_LIBRARY_PATH="$base/tcltk${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+exec "$base/bin/python3.12" -I -B -X utf8 -m mar_spots.gui "$@"

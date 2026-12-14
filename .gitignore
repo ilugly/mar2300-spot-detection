@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.egg-info/
+build/
+dist/
+data/
+runs/
+*.mar2300
+*.pt
+*.pth
+.DS_Store
+*.drx
+!src/mar_spots/spotcnn.pt
+!src/mar_spots/example.mar2300
