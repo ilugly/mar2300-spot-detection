@@ -16,6 +16,7 @@ from tkinter import filedialog, messagebox, ttk
 import numpy as np
 from PIL import Image, ImageTk
 
+from . import DEVICES
 from .cli import detector_offset, scan_reflections, series_frames
 from .gui_tools import Tools
 from .image import DEFAULT_CENTER_RADIUS_PX, read_mar2300
@@ -197,13 +198,14 @@ class App:
         footer = ttk.Frame(app, style="App.TFrame")
         footer.pack(side="bottom", fill="x", pady=(7, 0))
         self.status_label = ttk.Label(footer, textvariable=self.status, style="Status.TLabel", wraplength=750)
-        self.status_label.pack(side="left")
+        self.status_label.bind("<Configure>", lambda e: self.status_label.configure(wraplength=max(1, e.width - 6)))
         self.progress = ttk.Progressbar(footer, length=152)
         self.progress.pack(side="right")
         self.cancel_button = ttk.Button(footer, text="Отменить прогон", command=self.cancel_detection)
         self.cancel_button.pack(side="right", padx=(0, 8))
+        self.status_label.pack(side="left", fill="x", expand=True)
 
-        pages = ttk.Notebook(app)
+        self.pages = pages = ttk.Notebook(app)
         pages.pack(fill="both", expand=True)
         pages.enable_traversal()
         detect_page = ttk.Frame(pages, padding=12, style="App.TFrame")
@@ -211,16 +213,38 @@ class App:
         pages.add(detect_page, text="Поиск пятен")
         pages.add(tools_page, text="Инструменты")
         self.build_detection(detect_page)
-        self.tools = Tools(tools_page, self.task, self.set_status, self.controls)
+        self.tools = Tools(tools_page, self.task, self.set_status, self.controls, self.tool_defaults,
+                           DEFAULT_MODEL, EXAMPLE_FRAME, self.tool_progress)
+        pages.bind("<<NotebookTabChanged>>", lambda _: self.tools.refresh_defaults()
+                   if pages.select() == str(tools_page) else None)
         for setting in (self.model_name, self.limit, self.min_score, self.center_radius,
                         self.ranking, self.device, self.calibration):
             setting.trace_add("write", self.settings_changed)
 
-        def run_detection(_event):
+        def run_selected(_event):
             if pages.select() == str(detect_page):
                 self.detect_button.invoke()
+            else:
+                self.tools.run_button.invoke()
+            return "break"
 
-        root.bind("<Control-Return>", run_detection)
+        root.bind("<Control-Return>", run_selected)
+
+    def tool_defaults(self):
+        index = self.preview_choice.current()
+        image = self.frames[index] if 0 <= index < len(self.frames) else None
+        points = self.visible_points()
+        if self.selection is not None:
+            points = [points[self.selection]]
+        return {
+            "pixels": "\n".join(f'{p["x"]} {p["y"]}' for p in points),
+            "image": str(image) if image else "",
+            "directory": str(image.parent) if image else "",
+            "reference": str(self.saved_to) if self.saved_to else "",
+            "model": self.model_name.get(), "--device": self.device.get(),
+            "--calibration": self.calibration.get(), "--ranking": RANKINGS[self.ranking.get()],
+            "--min-score": self.min_score.get(), "--center-radius-px": self.center_radius.get(),
+        }
 
     def build_detection(self, page):
         page.columnconfigure(0, weight=1)
@@ -319,10 +343,16 @@ class App:
 
         self.update_actions()
 
-    def parameter(self, parent, row, column, title, value, choices=()):
+    def parameter(self, parent, row, column, title, value, choices=(), *, use_radios=False):
         ttk.Label(parent, text=title, style="Field.TLabel").grid(
             row=row, column=column, sticky="w", padx=(0, 8), pady=(0, 2))
-        if choices:
+        if choices and use_radios:
+            # Avoid Aqua's deferred native menu callback (TkInvokeMenu)
+            # when Apply destroys the settings dialog.
+            widget = ttk.Frame(parent)
+            for choice in choices:
+                ttk.Radiobutton(widget, text=choice, value=choice, variable=value).pack(side="left", padx=(0, 8))
+        elif choices:
             widget = ttk.Combobox(parent, textvariable=value, values=choices, state="readonly", width=16)
         else:
             widget = ttk.Entry(parent, textvariable=value, width=16)
@@ -346,7 +376,8 @@ class App:
         return (entry, "normal"), (button, "normal")
 
     def configure_search(self):
-        if tk.TkVersion >= 9 and self.root.tk.call("tk", "windowingsystem") == "aqua":
+        aqua_panel = tk.TkVersion >= 9 and self.root.tk.call("tk", "windowingsystem") == "aqua"
+        if aqua_panel:
             # Transient child windows stutter when dragged on macOS. A floating
             # panel stays above the main window without that parent linkage.
             self.root.tk.call("wm", "attributes", ".settings", "-class", "nspanel")
@@ -363,7 +394,7 @@ class App:
             (self.limit, "Кандидатов на кадр", ()),
             (self.min_score, "Мин. оценка (0–1)", ()),
             (self.ranking, "Ранжирование", tuple(RANKINGS)),
-            (self.device, "Устройство", ("cpu", "cuda", "mps")),
+            (self.device, "Устройство", DEVICES),
             (self.center_radius, "Радиус исключения центра, пикс.", ()),
         )
         values = [tk.StringVar(dialog, value=setting.get()) for setting, _, _ in fields]
@@ -373,7 +404,7 @@ class App:
         for column in range(2):
             settings.columnconfigure(column, weight=1)
         for index, ((_, title, choices), value) in enumerate(zip(fields, values)):
-            self.parameter(settings, 2 * (index // 2), index % 2, title, value, choices)
+            self.parameter(settings, 2 * (index // 2), index % 2, title, value, choices, use_radios=aqua_panel)
 
         ttk.Label(form, text="Веса SpotCNN (оставьте пустым для встроенной модели)", style="Field.TLabel").pack(anchor="w")
         model = tk.StringVar(dialog, value=self.model_name.get())
@@ -623,8 +654,7 @@ class App:
                     raise
                 raise ValueError("Установите зависимости модели командой python -m pip install '.[ml]'.") from exc
             check_cancelled()
-            if ((device == "cuda" and not learning.torch.cuda.is_available())
-                    or (device == "mps" and not learning.torch.backends.mps.is_available())):
+            if device == "mps" and not learning.torch.backends.mps.is_available():
                 raise ValueError(f"Устройство {device} недоступно. Выберите cpu.")
             offset = detector_offset(argparse.Namespace(calibration=calibration, offset_mm=(0, 0)))
             check_cancelled()
@@ -645,6 +675,9 @@ class App:
             return drx, frames, candidates
 
         def finished(result):
+            if cancel_event.is_set():
+                cancelled()
+                return
             self.drx, frames, self.candidates = result
             self.saved_to = None
             self.zoom.set(False)
@@ -668,7 +701,12 @@ class App:
         if self.cancel_event is not None and not self.cancel_event.is_set():
             self.cancel_event.set()
             self.update_actions()
-            self.set_status("Остановка поиска…")
+            self.set_status("Остановка операции…")
+
+    def tool_progress(self, label, done, total):
+        self.progress.stop()
+        self.progress.configure(mode="determinate", value=done, maximum=total)
+        self.set_status(f"{label}   ·   {min(done + 1, total)} из {total}")
 
     def show_progress(self, done, total, name):
         self.progress.stop()
@@ -727,7 +765,7 @@ class App:
                               (self.save_button, self.drx), (self.folder_button, self.saved_to)):
             button.configure(state="normal" if ready is not None and not self.busy else "disabled")
 
-    def task(self, work, success, status, failure=None, *,
+    def task(self, work, success, status, failure=None, *, on_error=None,
              cancel_event: Event | None = None, on_cancel: Callable[[], None] | None = None):
         if self.busy:
             return
@@ -767,13 +805,17 @@ class App:
                 self.cancel_event = None
                 for widget, state in self.controls:
                     widget.configure(state=state)
-                if cancelled:
+                # Tool writes may already be committed when a late cancellation arrives.
+                if kind == "error" and isinstance(payload, CancelledError):
                     if on_cancel is not None:
                         on_cancel()
                 elif kind == "error":
                     if failure is not None:
                         failure()
-                    self.error("Операция не выполнена", payload)
+                    if on_error is not None:
+                        on_error(payload)
+                    else:
+                        self.error("Операция не выполнена", payload)
                 else:
                     success(payload)
                 self.update_actions()

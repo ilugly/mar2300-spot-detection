@@ -12,10 +12,12 @@ import sys
 
 import numpy as np
 
+from . import DEVICES
 from .dataset import load_manifest, validate_frames
 from .drx import DrxFile, WAVELENGTH_TOLERANCE
 from .geometry import Geometry, calibrate_offset
 from .image import DEFAULT_CENTER_RADIUS_PX, read_mar2300
+from .progress import Progress, silent
 
 
 def series_frames(directory: Path) -> list[Path]:
@@ -42,7 +44,7 @@ def detector_offset(args: argparse.Namespace) -> tuple[float, float]:
 def inspect_drx(
     directory: Path, reference: DrxFile, offset: tuple[float, float],
     *, verify_pixels: bool = False, allow_missing: bool = False,
-    phi_range: tuple[float, float] | None = None,
+    phi_range: tuple[float, float] | None = None, progress: Progress = silent,
 ) -> dict:
     reflections_by_phi = defaultdict(list)
     for index, row in enumerate(reference.reflections, 1):
@@ -54,7 +56,9 @@ def inspect_drx(
     seen_phi = set()
     max_vector_error = 0.0
     mismatched = []
-    for path in series_frames(directory):
+    paths = series_frames(directory)
+    for number, path in enumerate(paths):
+        progress(f"{directory.name} / {path.name}", number, len(paths))
         image = read_mar2300(path)
         geometry = Geometry.from_image(image, offset)
         phi = round(geometry.phi, 4)
@@ -73,15 +77,18 @@ def inspect_drx(
             error = dist((calculated.qx, calculated.qy, calculated.qz), (row.qx, row.qy, row.qz))
             max_vector_error = max(max_vector_error, error)
             x, y = geometry.image_xy(row.dx, row.dy)
+            # MVView intensities identify half-pixel picks by rounding up.
+            col, row_index = floor(x + 0.50000001), floor(y + 0.50000001)
+            if not (0 <= col < geometry.width and 0 <= row_index < geometry.height):
+                raise ValueError(f"Reflection {index} is outside {path.name}: ({col}, {row_index})")
+            point = {"reflection": index, "xy": [x, y], "intensity": row.intensity}
             if verify_pixels:
-                # MVView exports half-pixel coordinates for these picks. Its
-                # stored intensity identifies the pixel selected by rounding up.
-                x, y = floor(x + 0.50000001), floor(y + 0.50000001)
-                if not (0 <= x < geometry.width and 0 <= y < geometry.height):
-                    raise ValueError(f"Reflection {index} is outside {path.name}: ({x}, {y})")
-                if image.counts[y, x] != row.intensity:
+                point["xy"] = [col, row_index]
+                intensity = int(image.counts[row_index, col])
+                if intensity != row.intensity:
                     mismatched.append(index)
-            points.append({"reflection": index, "xy": [x, y], "intensity": row.intensity})
+                    point["pixel_intensity"] = intensity
+            points.append(point)
         frames.append({"image": path.name, "phi": geometry.phi, "points": points})
     if not frames:
         raise ValueError(f"No .mar2300 frames in {directory}")
@@ -184,7 +191,7 @@ def detect_drx(
     }
 
 
-def import_drx(args: argparse.Namespace) -> dict:
+def import_drx(args: argparse.Namespace, progress: Progress = silent) -> dict:
     assignments = {}
     for split in ("train", "validation", "test"):
         for series in getattr(args, split):
@@ -212,14 +219,15 @@ def import_drx(args: argparse.Namespace) -> dict:
 
     rows = []
     summaries = {}
+    manifest_dir = args.manifest.parent.resolve()
     for series, split in assignments.items():
-        directory = args.directory / series
-        references = sorted(directory.glob("*.drx"))
+        directory = (args.directory / series).resolve()
+        references = [p for p in directory.iterdir() if p.suffix.lower() == ".drx" and p.is_file()]
         if len(references) != 1:
             raise ValueError(f"Expected one DRX file in {directory}, found {len(references)}")
         report = inspect_drx(
             directory, DrxFile.read(references[0]), offsets.get(series, (0, 0)),
-            verify_pixels=True, allow_missing=args.allow_missing, phi_range=phi_ranges.get(series),
+            verify_pixels=True, allow_missing=args.allow_missing, phi_range=phi_ranges.get(series), progress=progress,
         )
         mismatches = report["intensity_mismatches"]
         if mismatches:
@@ -230,7 +238,7 @@ def import_drx(args: argparse.Namespace) -> dict:
         for frame in annotated:
             points = list(dict.fromkeys(tuple(point["xy"]) for point in frame["points"]))
             rows.append({
-                "image": relpath(directory / frame["image"], args.manifest.parent),
+                "image": relpath(directory / frame["image"], manifest_dir),
                 "experiment": series,
                 "split": split,
                 "points": points,
@@ -248,17 +256,20 @@ def import_drx(args: argparse.Namespace) -> dict:
         if series in phi_ranges:
             summaries[series]["phi_range"] = report["phi_range"]
             summaries[series]["reflections_outside_phi_range"] = report["reflections_outside_phi_range"]
+    progress("Запись разметки", len(rows), len(rows))
     with args.manifest.open("x", encoding="utf-8") as stream:
         for row in rows:
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
     return {"manifest": str(args.manifest), "series": summaries}
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="mar-spots")
+def build_parser(parser_class=argparse.ArgumentParser):
+    parser = parser_class(prog="mar-spots")
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect", help="Show image dimensions, counts and header")
     inspect.add_argument("image", type=Path)
+    inspect.add_argument("--pixel", type=int, nargs=2, metavar=("X", "Y"), action="append",
+                         help="Read a zero-based pixel from the top left and show its MVView coordinates")
     validate = commands.add_parser("validate", help="Check images, point coordinates and splits")
     validate.add_argument("manifest", type=Path)
     export = commands.add_parser("export-drx", help="Export selected MVView points as a DRX file")
@@ -314,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
     detect.add_argument("checkpoint", type=Path)
     detect.add_argument("output", type=Path)
     for command in (train, evaluate, predict, detect):
-        command.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
+        command.add_argument("--device", choices=DEVICES, default="cpu")
     for command in (predict, detect):
         command.add_argument("--limit", type=int, default=25, help="Maximum candidates per frame")
     for command in (evaluate, predict, detect):
@@ -328,79 +339,105 @@ def main(argv: list[str] | None = None) -> int:
         calibration.add_argument("--offset-mm", nargs=2, type=float, metavar=("DX", "DY"),
                                  default=(0, 0), help="Effective offsets added to detector coordinates")
         calibration.add_argument("--calibration", type=Path, help="JSON from calibrate-offset for this setup")
-    args = parser.parse_args(argv)
-    try:
-        if args.command == "inspect":
-            image = read_mar2300(args.image)
-            result = {
-                "width": image.counts.shape[1],
-                "height": image.counts.shape[0],
-                "dtype": str(image.counts.dtype),
-                "min": int(image.counts.min()),
-                "max": int(image.counts.max()),
-                "header": image.header,
-            }
-        elif args.command == "validate":
-            frames = load_manifest(args.manifest)
-            validate_frames(frames)
-            result = {
-                "frames": len(frames),
-                "points": sum(len(frame.points) for frame in frames),
-                "frames_per_split": Counter(frame.split for frame in frames),
-            }
-        elif args.command == "export-drx":
-            image = read_mar2300(args.image)
-            geometry = Geometry.from_image(image, detector_offset(args))
-            reflections = [geometry.pick(image, x, y) for x, y in args.point]
-            DrxFile(geometry.wavelength, reflections).write(args.output)
-            result = {"output": str(args.output), "reflections": len(reflections)}
-        elif args.command == "calibrate-offset":
-            image = read_mar2300(args.image)
-            offset = calibrate_offset(image, DrxFile.read(args.reference), args.point)
-            result = {"offset_mm": offset, "image": str(args.image), "reference": str(args.reference)}
-        elif args.command == "import-drx":
-            result = import_drx(args)
-        elif args.command in ("train", "evaluate", "predict", "detect-drx"):
-            try:
-                from . import learning
-            except ModuleNotFoundError as exc:
-                if exc.name != "torch":
-                    raise
-                raise ValueError("Install the ml extra to use PyTorch commands") from exc
-            if args.command == "train":
-                result = learning.train(
-                    load_manifest(args.manifest), args.checkpoint, args.epochs, args.device, args.seed,
-                    init_checkpoint=args.init_checkpoint, learning_rate=args.learning_rate,
+    return parser
+
+
+def execute(args: argparse.Namespace, progress: Progress = silent) -> dict:
+    """Shared command implementation. Progress callbacks may cancel before the next unit of work."""
+    if args.command == "inspect":
+        image = read_mar2300(args.image)
+        result = {
+            "width": image.counts.shape[1],
+            "height": image.counts.shape[0],
+            "dtype": str(image.counts.dtype),
+            "min": int(image.counts.min()),
+            "max": int(image.counts.max()),
+            "header": image.header,
+        }
+        if args.pixel:
+            height, width = image.counts.shape
+            result["pixels"] = []
+            for x, y in args.pixel:
+                if not (0 <= x < width and 0 <= y < height):
+                    raise ValueError(f"Pixel ({x}, {y}) outside {width} × {height}")
+                result["pixels"].append({"xy": [x, y], "mvview": [x + 1, height - y],
+                                         "intensity": int(image.counts[y, x])})
+    elif args.command == "validate":
+        frames = load_manifest(args.manifest)
+        validate_frames(frames, progress=progress)
+        result = {
+            "frames": len(frames),
+            "points": sum(len(frame.points) for frame in frames),
+            "frames_per_split": Counter(frame.split for frame in frames),
+        }
+    elif args.command == "export-drx":
+        image = read_mar2300(args.image)
+        geometry = Geometry.from_image(image, detector_offset(args))
+        reflections = [geometry.pick(image, x, y) for x, y in args.point]
+        DrxFile(geometry.wavelength, reflections).write(args.output)
+        result = {
+            "output": str(args.output), "reflections": len(reflections),
+            "points": [{"mvview": [x, y], "xy": [x - 1, geometry.height - y],
+                        "intensity": row.intensity, "detector_mm": [row.dx, row.dy],
+                        "q": [row.qx, row.qy, row.qz]} for (x, y), row in zip(args.point, reflections)],
+        }
+    elif args.command == "calibrate-offset":
+        image = read_mar2300(args.image)
+        offset = calibrate_offset(image, DrxFile.read(args.reference), args.point)
+        result = {"offset_mm": offset, "image": str(args.image), "reference": str(args.reference)}
+    elif args.command == "import-drx":
+        result = import_drx(args, progress)
+    elif args.command in ("train", "evaluate", "predict", "detect-drx"):
+        try:
+            from . import learning
+        except ModuleNotFoundError as exc:
+            if exc.name != "torch":
+                raise
+            raise ValueError("Install the ml extra to use PyTorch commands") from exc
+        if args.device == "mps" and not learning.torch.backends.mps.is_available():
+            raise ValueError(f"{args.device} is unavailable. Select cpu.")
+        if args.command == "train":
+            result = learning.train(
+                load_manifest(args.manifest), args.checkpoint, args.epochs, args.device, args.seed,
+                init_checkpoint=args.init_checkpoint, learning_rate=args.learning_rate, progress=progress,
+            )
+        else:
+            model = learning.load_model(args.checkpoint, args.device)
+            if args.command == "evaluate":
+                result = learning.evaluate(
+                    model, load_manifest(args.manifest), args.split,
+                    min_score=args.min_score, ranking=args.ranking,
+                    match_radius=args.match_radius_px if args.match_radius_px is not None else learning.MATCH_RADIUS,
+                    details=args.details, center_radius_px=args.center_radius_px, progress=progress,
                 )
             else:
-                model = learning.load_model(args.checkpoint, args.device)
-                if args.command == "evaluate":
-                    result = learning.evaluate(
-                        model, load_manifest(args.manifest), args.split,
-                        min_score=args.min_score, ranking=args.ranking,
-                        match_radius=args.match_radius_px if args.match_radius_px is not None else learning.MATCH_RADIUS,
-                        details=args.details, center_radius_px=args.center_radius_px,
+                def find_spots(counts):
+                    return learning.predict(
+                        model, counts, args.limit, min_score=args.min_score, ranking=args.ranking,
+                        center_radius_px=args.center_radius_px,
                     )
-                else:
-                    def find_spots(counts):
-                        return learning.predict(
-                            model, counts, args.limit, min_score=args.min_score, ranking=args.ranking,
-                            center_radius_px=args.center_radius_px,
-                        )
 
-                    if args.command == "detect-drx":
-                        result = detect_drx(args.input, args.output, detector_offset(args), find_spots,
-                                            frame_range=args.frame_range)
-                        result.update(ranking=args.ranking, min_score=args.min_score, limit=args.limit,
-                                      center_radius_px=args.center_radius_px)
-                    else:
-                        counts = read_mar2300(args.image).counts
-                        result = {"image": str(args.image), "candidates": find_spots(counts)}
-        else:
-            result = inspect_drx(
-                args.directory, DrxFile.read(args.reference), detector_offset(args),
-                verify_pixels=args.verify_pixels, allow_missing=args.allow_missing,
-            )
+                if args.command == "detect-drx":
+                    result = detect_drx(args.input, args.output, detector_offset(args), find_spots,
+                                        frame_range=args.frame_range)
+                    result.update(ranking=args.ranking, min_score=args.min_score, limit=args.limit,
+                                  center_radius_px=args.center_radius_px)
+                else:
+                    counts = read_mar2300(args.image).counts
+                    result = {"image": str(args.image), "candidates": find_spots(counts)}
+    else:
+        result = inspect_drx(
+            args.directory, DrxFile.read(args.reference), detector_offset(args),
+            verify_pixels=args.verify_pixels, allow_missing=args.allow_missing, progress=progress,
+        )
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        result = execute(args)
     except (OSError, ValueError) as exc:
         print(f"{parser.prog}: {exc}", file=sys.stderr)
         return 1

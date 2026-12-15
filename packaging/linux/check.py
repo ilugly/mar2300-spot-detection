@@ -12,7 +12,7 @@ from PIL import ImageGrab
 
 from mar_spots.drx import DrxFile
 from mar_spots.gui import App, EXAMPLE_FRAME
-from mar_spots.gui_tools import run_command
+from mar_spots.gui_tools import OPERATIONS
 
 
 def wait_ready():
@@ -44,7 +44,18 @@ with patch("tkinter.messagebox.showerror") as errors, tempfile.TemporaryDirector
     with patch("tkinter.filedialog.asksaveasfilename", return_value=str(path)):
         app.save_button.invoke()
     assert len(DrxFile.read(path).reflections) == 13
-    report = json.loads(run_command(["inspect-drx", str(EXAMPLE_FRAME.parent), str(path), "--verify-pixels"]))
+    tools = app.tools
+    app.pages.select(1)
+    tools.operation.set(next(name for name, op in OPERATIONS.items() if op[0] == "inspect-drx"))
+    tools.operation.event_generate("<<ComboboxSelected>>")
+    root.update()
+    assert tools.arguments().directory == EXAMPLE_FRAME.parent
+    assert tools.arguments().reference == path
+    tools.run_button.invoke()
+    wait_ready()
+    assert tools.report, tools.message
+    report = json.loads(tools.report)
+    assert report["reflection_count"] == 13
     assert report["intensity_mismatches"] == []
     errors.assert_not_called()
 root.destroy()

@@ -12,6 +12,12 @@ from mar_spots.image import DetectorImage
 
 @unittest.skipUnless(find_spec("torch"), "PyTorch is optional")
 class ModelTest(unittest.TestCase):
+    def test_unsupported_device_is_rejected_before_loading_weights(self):
+        from mar_spots.learning import load_model
+
+        with self.assertRaisesRegex(ValueError, "Unsupported device"):
+            load_model(Path("missing.pt"), "unknown")
+
     def test_contrast_ranking_can_filter_a_flat_frame(self):
         import torch
 

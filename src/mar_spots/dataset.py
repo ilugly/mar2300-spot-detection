@@ -6,6 +6,7 @@ from math import isfinite
 from pathlib import Path
 
 from .image import read_mar2300
+from .progress import Progress, silent
 
 
 @dataclass(frozen=True)
@@ -34,12 +35,14 @@ def load_manifest(path: Path) -> list[Frame]:
     frames = []
     seen_images: set[Path] = set()
     experiment_splits: dict[str, str] = {}
+    # Resolve the directory before joining relative paths with ".." on Windows.
+    directory = path.parent.resolve()
     with path.open(encoding="utf-8-sig") as handle:
         for line_no, line in enumerate(handle, 1):
             if not line.strip():
                 continue
             try:
-                frame = _parse_frame(json.loads(line), path.parent)
+                frame = _parse_frame(json.loads(line), directory)
                 if frame.image in seen_images:
                     raise ValueError(f"Duplicate image: {frame.image}")
                 previous_split = experiment_splits.setdefault(frame.experiment, frame.split)
@@ -90,8 +93,9 @@ def _parse_point(raw: object) -> Point:
     return Point(float(raw[0]), float(raw[1]))
 
 
-def validate_frames(frames: list[Frame]) -> None:
-    for frame in frames:
+def validate_frames(frames: list[Frame], *, progress: Progress = silent) -> None:
+    for index, frame in enumerate(frames):
+        progress(frame.image.name, index, len(frames))
         try:
             image = read_mar2300(frame.image)
             validate_bounds(frame.points, image.counts.shape)

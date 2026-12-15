@@ -9,9 +9,11 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from . import DEVICES
 from .dataset import Frame, Point, validate_bounds
 from .image import DEFAULT_CENTER_RADIUS_PX, read_mar2300
 from .model import SpotCNN, point_target, spot_loss
+from .progress import Progress, silent
 
 PATCH_SIZE = 32
 TARGET_RADIUS = 2
@@ -33,12 +35,13 @@ def _spot_points(frame: Frame, shape: tuple[int, int]) -> tuple[Point, ...]:
     )
 
 
-def _training_patches(frames: list[Frame], seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _training_patches(frames: list[Frame], seed: int, progress: Progress) -> tuple[torch.Tensor, torch.Tensor]:
     rng = np.random.default_rng(seed)
     inputs = []
     targets = []
     half = PATCH_SIZE // 2
-    for frame in frames:
+    for index, frame in enumerate(frames):
+        progress(f"Подготовка фрагментов · {frame.image.name}", index, len(frames))
         if not frame.points and not frame.complete:
             continue
         counts = read_mar2300(frame.image).counts
@@ -86,8 +89,10 @@ def _training_patches(frames: list[Frame], seed: int) -> tuple[torch.Tensor, tor
 
 def train(
     frames: list[Frame], output: Path, epochs: int, device: str, seed: int, *,
-    init_checkpoint: Path | None = None, learning_rate: float = 0.001,
+    init_checkpoint: Path | None = None, learning_rate: float = 0.001, progress: Progress = silent,
 ) -> dict:
+    if device not in DEVICES:
+        raise ValueError(f"Unsupported device: {device}")
     training = [frame for frame in frames if frame.split == "train"]
     if not any(frame.points for frame in training):
         raise ValueError("Training requires annotated points in the train split")
@@ -100,7 +105,7 @@ def train(
     torch.manual_seed(seed)
     model = SpotCNN().to(device) if init_checkpoint is None else load_model(init_checkpoint, device)
     model.train()
-    inputs, targets = _training_patches(training, seed)
+    inputs, targets = _training_patches(training, seed, progress)
     positive = int(targets.sum())
     if positive == 0:
         raise ValueError("Training requires annotated points outside the frame center")
@@ -108,15 +113,18 @@ def train(
     inputs, targets = inputs.to(device), targets.to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
     history = []
-    for _ in range(epochs):
+    for epoch in range(epochs):
         total = torch.zeros((), device=device)
-        for batch in torch.randperm(len(inputs)).to(device).split(32):
+        batches = torch.randperm(len(inputs)).to(device).split(32)
+        for index, batch in enumerate(batches):
+            progress(f"Эпоха {epoch + 1} из {epochs}", index, len(batches))
             optimizer.zero_grad()
             loss = spot_loss(model(inputs[batch]), targets[batch], weight)
             loss.backward()
             optimizer.step()
             total += loss.detach() * len(batch)
         history.append(total.item() / len(inputs))
+    progress("Запись весов", epochs, epochs)
     with output.open("xb") as stream:
         torch.save(model.cpu().state_dict(), stream)
     return {
@@ -129,6 +137,8 @@ def train(
 
 
 def load_model(checkpoint: Path, device: str) -> SpotCNN:
+    if device not in DEVICES:
+        raise ValueError(f"Unsupported device: {device}")
     model = SpotCNN()
     model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
     return model.to(device).eval()
@@ -207,15 +217,15 @@ def predict(
 def evaluate(
     model: SpotCNN, frames: list[Frame], split: str, *,
     min_score: float = 0.0, ranking: str = "cnn", match_radius: float = MATCH_RADIUS, details: bool = False,
-    center_radius_px: int = DEFAULT_CENTER_RADIUS_PX,
+    center_radius_px: int = DEFAULT_CENTER_RADIUS_PX, progress: Progress = silent,
 ) -> dict:
     if not isfinite(match_radius) or match_radius < 0:
         raise ValueError("Match radius must be finite and nonnegative")
     totals = defaultdict(Counter)
     frame_results = []
-    for frame in frames:
-        if frame.split != split or (not frame.points and not frame.complete):
-            continue
+    selected_frames = [frame for frame in frames if frame.split == split and (frame.points or frame.complete)]
+    for index, frame in enumerate(selected_frames):
+        progress(frame.image.name, index, len(selected_frames))
         counts = read_mar2300(frame.image).counts
         annotations = _spot_points(frame, counts.shape)
         if not annotations and not frame.complete:
